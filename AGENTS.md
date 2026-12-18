@@ -116,5 +116,9 @@ Built in stages, each reviewed before the next:
 4. Next — to be agreed with Ryan.
 - UI tests: sidebar rows scope their IDs, so tests find them by accessible name
   (`TestQueryExt::find_by_label`) and click the centre (`tests/shell_ui.rs`).
+- Gotcha: `Button` always centres its `.label()`/`.icon()` (the inner row's style is
+  crate-private), so `.justify_start()` on the button does nothing. For a leading-aligned
+  button, skip label/icon and add one `h_flex().w_full()` child, plus an
+  `accessibility_label`.
 - Gotcha: a `render_*` helper taking `cx: &mut Context<Self>` and returning `impl IntoElement`
   keeps `cx` borrowed (Rust 2024 captures it); return `AnyElement` if it is called in a loop.

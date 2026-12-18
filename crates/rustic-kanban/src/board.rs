@@ -328,6 +328,7 @@ impl BoardView {
             }
         };
         let theme = cx.theme();
+        let quiet_text = theme.muted_foreground;
 
         let add_card = {
             let (board, column) = (board.clone(), column.clone());
@@ -392,20 +393,30 @@ impl BoardView {
                                 .child("No cards"),
                         )
                     })
-                    .children(tiles),
-            )
-            .child(
-                div().p_2().child(
-                    Button::new(SharedString::from(format!("add-card-{}", column.id.0)))
-                        .ghost()
-                        .small()
-                        .cursor_pointer()
-                        .w_full()
-                        .justify_start()
-                        .icon(IconName::Plus)
-                        .label("Add card…")
-                        .on_click(add_card),
-                ),
+                    .children(tiles)
+                    // Directly under the last card, where the new card will appear.
+                    // Button centres its own label and icon, so the content is one
+                    // full-width row that sets its own leading alignment, matching
+                    // the cards' leading edge.
+                    .child(
+                        Button::new(SharedString::from(format!("add-card-{}", column.id.0)))
+                            .ghost()
+                            .small()
+                            .cursor_pointer()
+                            .w_full()
+                            .flex_shrink_0()
+                            .mb_2()
+                            .accessibility_label(format!("Add card to {}…", column.name))
+                            .on_click(add_card)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .text_color(quiet_text)
+                                    .child(Icon::new(IconName::Plus).small())
+                                    .child("Add card…"),
+                            ),
+                    ),
             )
             .into_any_element()
     }
