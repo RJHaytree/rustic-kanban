@@ -365,6 +365,7 @@ impl BoardView {
             .w_72()
             .flex_shrink_0()
             .min_h_0()
+            .max_h_full()
             .bg(surfaces(cx).panel)
             .border_1()
             .border_color(theme.border)
@@ -375,7 +376,8 @@ impl BoardView {
             .child(
                 v_flex()
                     .id(SharedString::from(format!("column-cards-{}", column.id.0)))
-                    .flex_1()
+                    // Its own height until the column reaches the board's, then it
+                    // shrinks and scrolls.
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&card_scroll)
@@ -483,13 +485,14 @@ impl BoardView {
         for ix in 0..self.board.columns.len() {
             columns.push(self.render_column(ix, cx));
         }
-        // Columns stretch to the board's height and scroll their own cards; the row
-        // scrolls sideways when the columns are wider than the window.
+        // Each column is as tall as its cards, up to the board's height, then scrolls
+        // its own cards; the row scrolls sideways when the columns are wider than the
+        // window.
         h_flex()
             .id("board-columns")
             .flex_1()
             .min_h_0()
-            .items_stretch()
+            .items_start()
             .overflow_x_scroll()
             .track_scroll(&self.columns_scroll)
             .horizontal_scrollbar(&self.columns_scroll)

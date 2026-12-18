@@ -316,6 +316,7 @@ fn project_card(
     let theme = cx.theme();
     let id = summary.project.id.0;
     let percent = summary.percent_done();
+    let is_empty = summary.total() == 0;
 
     // Three bands: identity (name, with the headline figure at the trailing edge),
     // the progress bar, then supporting detail. Every band shares the card's inset,
@@ -337,19 +338,37 @@ fn project_card(
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(summary.project.name.clone()),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{percent:.0}% done")),
-                ),
+                .when(!is_empty, |row| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{percent:.0}% done")),
+                    )
+                }),
         )
-        .child(
-            Progress::new(SharedString::from(format!("progress-{id}")))
-                .value(percent)
-                .accessibility_label(format!("{percent:.0}% done")),
-        )
+        // An empty board has no progress to report, so a 0% bar would mislead. A dashed
+        // line holds the bar's place instead, keeping every card the same height.
+        .map(|content| {
+            if is_empty {
+                content.child(
+                    div().h_2().flex().items_center().child(
+                        div()
+                            .w_full()
+                            .border_t_1()
+                            .border_dashed()
+                            .border_color(theme.border),
+                    ),
+                )
+            } else {
+                content.child(
+                    Progress::new(SharedString::from(format!("progress-{id}")))
+                        .value(percent)
+                        .accessibility_label(format!("{percent:.0}% done")),
+                )
+            }
+        })
         .child(
             h_flex()
                 .flex_wrap()
