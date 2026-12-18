@@ -90,6 +90,13 @@ impl NotesView {
         self.notes.iter().find(|note| note.id == id)
     }
 
+    /// Shows `id`, e.g. from a search result. The list is re-read first, since the
+    /// note may be newer than this view's copy.
+    pub(crate) fn reveal(&mut self, id: NoteId, cx: &mut Context<Self>) {
+        self.reload(cx);
+        self.select(id, cx);
+    }
+
     fn select(&mut self, id: NoteId, cx: &mut Context<Self>) {
         if self.selected != Some(id) {
             self.finish_editing(cx);

@@ -50,6 +50,17 @@ const PROJECTS: [(&str, &[DemoCard]); 4] = [
     ("Home renovation", &[]),
 ];
 
+/// Labels for demo cards, by card title.
+const LABELS: [(&str, &[&str]); 7] = [
+    ("Accessibility audit", &["Design", "Urgent"]),
+    ("Finalise homepage copy", &["Copy"]),
+    ("Build pricing page", &["Frontend"]),
+    ("Migrate blog posts", &["Backend", "Urgent"]),
+    ("Crash on rotate (Android)", &["Bug", "Urgent"]),
+    ("Login with passkeys", &["Backend"]),
+    ("Dark mode polish", &["Design"]),
+];
+
 /// A note to create: the project it belongs to (by name, or None for a general
 /// note), its title and its Markdown body.
 type DemoNote = (Option<&'static str>, &'static str, &'static str);
@@ -82,6 +93,10 @@ pub fn seed(store: &mut Store, today: Date) -> StoreResult<()> {
         for &(title, column_ix, due_in_days) in cards {
             let column = board.columns[column_ix].0.id;
             let card = store.add_card(column, title)?;
+            if let Some((_, labels)) = LABELS.iter().find(|(name, _)| *name == title) {
+                let labels: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+                store.set_card_labels(card, &labels)?;
+            }
             if let Some(days) = due_in_days {
                 store.set_card_due(card, Some(today.checked_add(days.days())?))?;
             }

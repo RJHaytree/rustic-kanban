@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -22,7 +22,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use jiff::civil::Date;
-use kanban_store::{Board, Card, CardId, Column, ColumnId, ProjectId};
+use kanban_store::{Board, Card, CardId, Column, ColumnId, NoteId, ProjectId};
 
 use crate::card_editor::{self, CardDialog};
 use crate::dates::relative_day;
@@ -58,6 +58,12 @@ pub struct BoardView {
     tab: BoardTab,
     /// The project's notes, shown on the Notes tab.
     notes: Entity<NotesView>,
+    /// Which cards the Board tab shows.
+    filter: CardFilter,
+    /// A card found by search: outlined and focused until the next press.
+    located: Option<CardId>,
+    /// Focus for the located card, so the keyboard lands on it (Enter opens it).
+    located_focus: FocusHandle,
 }
 
 /// The board header's tabs.
@@ -87,6 +93,9 @@ impl BoardView {
             card_scrolls: HashMap::new(),
             tab: BoardTab::Board,
             notes: cx.new(|cx| NotesView::new(Some(project), cx)),
+            filter: CardFilter::default(),
+            located: None,
+            located_focus: cx.focus_handle(),
         };
         view.reload(cx);
         view
@@ -131,6 +140,7 @@ impl BoardView {
         command: impl FnOnce(&mut Database) -> kanban_store::StoreResult<()>,
     ) -> Outcome {
         let result = command(cx.global_mut::<Database>());
+        self.located = None;
         self.reload(cx);
         cx.emit(BoardEvent::Changed);
         result.map_err(|error| format!("Couldn’t {what}: {error}").into())
@@ -142,12 +152,12 @@ impl BoardView {
         title: &str,
         description: &str,
         due: Option<Date>,
+        labels: &[String],
         cx: &mut Context<Self>,
     ) -> Outcome {
         self.change(cx, "add the card", |store| {
-            store
-                .add_card_with_details(column, title, description, due)
-                .map(|_| ())
+            let card = store.add_card_with_details(column, title, description, due)?;
+            store.set_card_labels(card, labels)
         })
     }
 
@@ -157,11 +167,65 @@ impl BoardView {
         title: &str,
         description: &str,
         due: Option<Date>,
+        labels: &[String],
         cx: &mut Context<Self>,
     ) -> Outcome {
         self.change(cx, "save the card", |store| {
-            store.update_card(card, title, description, due)
+            store.update_card(card, title, description, due)?;
+            store.set_card_labels(card, labels)
         })
+    }
+
+    /// Every label on this board, sorted and without repeats (ignoring case), for
+    /// the card dialog and the filter.
+    pub(crate) fn labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = Vec::new();
+        for card in self.board.columns.iter().flat_map(|(_, cards)| cards) {
+            for label in &card.labels {
+                if !labels.iter().any(|known| known.eq_ignore_ascii_case(label)) {
+                    labels.push(label.clone());
+                }
+            }
+        }
+        labels.sort_by_key(|label| label.to_lowercase());
+        labels
+    }
+
+    /// Shows a card found by search: switches to the Board tab, clears a filter
+    /// that would hide it, scrolls it into view across and down, then outlines it
+    /// and moves keyboard focus onto it, so Enter opens it.
+    pub fn locate_card(&mut self, card: CardId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((column, ix)) = self.locate(card) else {
+            return;
+        };
+        self.tab = BoardTab::Board;
+        let today = self.today;
+        let Some(column_ix) = self.board.columns.iter().position(|(c, _)| c.id == column) else {
+            return;
+        };
+        let stage = Stage::of(column_ix, self.board.columns.len());
+        let cards = &self.board.columns[column_ix].1;
+        if !self.filter.matches(&cards[ix], stage, today) {
+            self.filter = CardFilter::default();
+        }
+        // The card's place among the cards the column shows.
+        let shown_ix = cards[..ix]
+            .iter()
+            .filter(|card| self.filter.matches(card, stage, today))
+            .count();
+        self.columns_scroll.scroll_to_item(column_ix);
+        if let Some(cards_scroll) = self.card_scrolls.get(&column) {
+            cards_scroll.scroll_to_item(shown_ix);
+        }
+        self.located = Some(card);
+        window.focus(&self.located_focus, cx);
+        cx.notify();
+    }
+    /// Shows the Notes tab with `note` selected, e.g. from a search result.
+    pub(crate) fn show_note(&mut self, note: NoteId, cx: &mut Context<Self>) {
+        self.tab = BoardTab::Notes;
+        self.notes.update(cx, |notes, cx| notes.reveal(note, cx));
+        cx.notify();
     }
 
     pub(crate) fn delete_card(&mut self, card: CardId, cx: &mut Context<Self>) -> Outcome {
@@ -240,6 +304,18 @@ impl BoardView {
     /// The board's toolbar: which project this is and how far along it is, then
     /// the board-wide commands at the trailing edge.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let filter_button = self.render_filter_button(cx);
+        let clear_filters = self.filter.is_active().then(|| {
+            Button::new("clear-filters")
+                .ghost()
+                .small()
+                .cursor_pointer()
+                .label("Clear filters")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.filter = CardFilter::default();
+                    cx.notify();
+                }))
+        });
         let theme = cx.theme();
         let board = cx.entity().downgrade();
         let emit = move |event: fn() -> BoardEvent| {
@@ -274,7 +350,7 @@ impl BoardView {
                     .child(self.progress_line()),
             )
             .when(self.tab == BoardTab::Board, |header| {
-                header.child(
+                header.children(clear_filters).child(filter_button).child(
                     Button::new("add-column")
                         .small()
                         .cursor_pointer()
@@ -361,16 +437,26 @@ impl BoardView {
             }
         };
 
+        // Hidden cards keep their place: each tile's index is its position in the
+        // whole column, so moves still land where the user expects.
         let tiles: Vec<AnyElement> = cards
             .iter()
             .enumerate()
+            .filter(|(_, card)| self.filter.matches(card, stage, today))
             .map(|(card_ix, card)| {
                 let place = CardPlace {
                     column: column.id,
                     ix: card_ix,
                     count: cards.len(),
                 };
-                card_tile(card, place, stage, today, &places, &board, cx)
+                let tile = Tile {
+                    stage,
+                    today,
+                    located: (self.located == Some(card.id)).then_some(&self.located_focus),
+                    places: &places,
+                    board: &board,
+                };
+                card_tile(card, place, &tile, cx)
             })
             .collect();
 
@@ -378,6 +464,8 @@ impl BoardView {
         // inserts above that card instead.
         v_flex()
             .id(SharedString::from(format!("column-{}", column.id.0)))
+            // Registered for UI tests, which measure the column; adds no layout.
+            .test_support()
             .w_72()
             .flex_shrink_0()
             .min_h_0()
@@ -388,7 +476,7 @@ impl BoardView {
             .rounded(theme.radius_lg)
             .drag_over::<DraggedCard>(|style, _, _, cx| style.bg(cx.theme().tokens.drop_target))
             .on_drop(drop_at_end)
-            .child(self.render_column_header(column, cards.len(), ix, stage, cx))
+            .child(self.render_column_header(column, cards.len(), tiles.len(), ix, stage, cx))
             .child(
                 v_flex()
                     .id(SharedString::from(format!("column-cards-{}", column.id.0)))
@@ -397,18 +485,21 @@ impl BoardView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&card_scroll)
-                    .vertical_scrollbar(&card_scroll)
                     .on_scroll(stop_when_scrollable)
                     .px_2()
                     .gap_2()
-                    .when(cards.is_empty(), |list| {
+                    .when(tiles.is_empty(), |list| {
                         list.child(
                             div()
                                 .px_1()
                                 .py_2()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child("No cards"),
+                                .child(if cards.is_empty() {
+                                    "No cards"
+                                } else {
+                                    "No matching cards"
+                                }),
                         )
                     })
                     .children(tiles)
@@ -434,8 +525,75 @@ impl BoardView {
                                     .child(Icon::new(IconName::Plus).small())
                                     .child("Add card…"),
                             ),
-                    ),
+                    )
+                    // Last, after the cards: `scroll_to_item` counts children, so the
+                    // scrollbar must not come first.
+                    .vertical_scrollbar(&card_scroll),
             )
+            .into_any_element()
+    }
+
+    /// The Filter button: its menu chooses a due date and labels to show. While a
+    /// filter is on, the button stays selected and counts the choices, so the
+    /// board never hides cards without saying so.
+    fn render_filter_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let board = cx.entity().downgrade();
+        let labels = self.labels();
+        let filter = self.filter.clone();
+        let text = match filter.count() {
+            0 => "Filter".to_owned(),
+            n => format!("Filter · {n}"),
+        };
+
+        Button::new("board-filter")
+            .small()
+            .cursor_pointer()
+            .icon(Icon::new(LucideIcon::ListFilter))
+            .label(text)
+            .selected(filter.is_active())
+            .accessibility_label(match filter.count() {
+                0 => "Filter cards".to_owned(),
+                n => format!("Filter cards, {n} on"),
+            })
+            .dropdown_menu(move |menu, _, _| {
+                let change = |edit: Rc<dyn Fn(&mut CardFilter)>| {
+                    let board = board.clone();
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        board
+                            .update(cx, |board, cx| {
+                                edit(&mut board.filter);
+                                cx.notify();
+                            })
+                            .ok();
+                    }
+                };
+                let mut menu = menu
+                    .label("Due")
+                    .item(
+                        PopupMenuItem::new("Overdue")
+                            .checked(filter.due == Some(DueFilter::Overdue))
+                            .on_click(change(Rc::new(|f| f.toggle_due(DueFilter::Overdue)))),
+                    )
+                    .item(
+                        PopupMenuItem::new("Due this week")
+                            .checked(filter.due == Some(DueFilter::ThisWeek))
+                            .on_click(change(Rc::new(|f| f.toggle_due(DueFilter::ThisWeek)))),
+                    )
+                    .separator()
+                    .label("Labels");
+                if labels.is_empty() {
+                    menu = menu.item(PopupMenuItem::new("No labels yet").disabled(true));
+                }
+                for label in &labels {
+                    let name = label.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(filter.has_label(label))
+                            .on_click(change(Rc::new(move |f| f.toggle_label(&name)))),
+                    );
+                }
+                menu
+            })
             .into_any_element()
     }
 
@@ -445,10 +603,17 @@ impl BoardView {
         &self,
         column: &Column,
         card_count: usize,
+        shown: usize,
         ix: usize,
         stage: Stage,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // While a filter hides cards, the pill says how many of how many show.
+        let count = if shown == card_count {
+            card_count.to_string()
+        } else {
+            format!("{shown}/{card_count}")
+        };
         let board = cx.entity().downgrade();
         let column_count = self.board.columns.len();
         let column = column.clone();
@@ -479,7 +644,7 @@ impl BoardView {
                     .bg(theme.muted)
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(card_count.to_string()),
+                    .child(count),
             )
             .child(div().flex_1())
             .child(
@@ -511,11 +676,13 @@ impl BoardView {
             .items_start()
             .overflow_x_scroll()
             .track_scroll(&self.columns_scroll)
-            .horizontal_scrollbar(&self.columns_scroll)
             .gap_3()
             .px_6()
             .py_4()
             .children(columns)
+            // Last, after the columns, so column `ix` is child `ix` for
+            // `scroll_to_item`.
+            .horizontal_scrollbar(&self.columns_scroll)
     }
 
     /// Every column's id and name, for "Move to …" menu items.
@@ -533,6 +700,15 @@ impl Render for BoardView {
         let tab = self.tab;
         v_flex()
             .size_full()
+            // The next press anywhere on the board ends a search's outline.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.located.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_header(cx))
             .child(
                 // The tabs sit on the header's lower edge, aligned with its text.
@@ -652,6 +828,77 @@ impl Due {
     }
 }
 
+/// Which cards the Board tab shows: those with any of the chosen labels (all
+/// cards when none is chosen), narrowed by due date when one is chosen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CardFilter {
+    /// Chosen labels, lowercased.
+    labels: Vec<String>,
+    due: Option<DueFilter>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DueFilter {
+    Overdue,
+    /// Due today or within the next six days, like the Overview's figure.
+    ThisWeek,
+}
+
+impl CardFilter {
+    fn is_active(&self) -> bool {
+        !self.labels.is_empty() || self.due.is_some()
+    }
+
+    /// How many choices are made, for the Filter button.
+    fn count(&self) -> usize {
+        self.labels.len() + usize::from(self.due.is_some())
+    }
+
+    fn has_label(&self, label: &str) -> bool {
+        self.labels.contains(&label.to_lowercase())
+    }
+
+    fn toggle_label(&mut self, label: &str) {
+        let label = label.to_lowercase();
+        match self.labels.iter().position(|chosen| *chosen == label) {
+            Some(ix) => {
+                self.labels.remove(ix);
+            }
+            None => self.labels.push(label),
+        }
+    }
+
+    /// Choosing the due filter already chosen turns it off.
+    fn toggle_due(&mut self, due: DueFilter) {
+        self.due = if self.due == Some(due) {
+            None
+        } else {
+            Some(due)
+        };
+    }
+
+    fn matches(&self, card: &Card, stage: Stage, today: Date) -> bool {
+        let labels_match = self.labels.is_empty()
+            || card
+                .labels
+                .iter()
+                .any(|label| self.labels.contains(&label.to_lowercase()));
+        let due_matches = match self.due {
+            None => true,
+            Some(DueFilter::Overdue) => card
+                .due
+                .is_some_and(|due| Due::of(due, today, stage) == Due::Overdue),
+            Some(DueFilter::ThisWeek) => {
+                stage != Stage::Done
+                    && card.due.is_some_and(|due| {
+                        matches!(today.until(due).map(|span| span.get_days()), Ok(0..=6))
+                    })
+            }
+        };
+        labels_match && due_matches
+    }
+}
+
 /// The value carried while a card is dragged; it also draws the drag preview, a
 /// copy of the card as it looks on the board.
 #[derive(Clone)]
@@ -691,6 +938,14 @@ fn card_content(card: &Card, stage: Stage, today: Date, cx: &App) -> Div {
         .w_full()
         .gap_2()
         .items_start()
+        .when(!card.labels.is_empty(), |content| {
+            content.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(card.labels.iter().map(|label| label_chip(label, cx))),
+            )
+        })
         .child(
             div()
                 .w_full()
@@ -739,10 +994,25 @@ fn card_content(card: &Card, stage: Stage, today: Date, cx: &App) -> Div {
         })
 }
 
-/// The card as a screen reader announces it: the title, then what the details
-/// row shows.
+/// A label on a card: neutral, so the words carry it, never a colour.
+fn label_chip(label: &str, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .px_1p5()
+        .rounded(theme.radius)
+        .bg(theme.muted)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(label.to_owned())
+}
+
+/// The card as a screen reader announces it: the title, then its labels and what
+/// the details row shows.
 fn card_label(card: &Card, stage: Stage, today: Date) -> String {
     let mut label = card.title.clone();
+    if !card.labels.is_empty() {
+        label.push_str(&format!(", labels {}", card.labels.join(", ")));
+    }
     if let Some(due) = card.due {
         let when = relative_day(due, today);
         match Due::of(due, today, stage) {
@@ -756,6 +1026,18 @@ fn card_label(card: &Card, stage: Stage, today: Date) -> String {
     label
 }
 
+/// What every card in a column shares when it is drawn.
+#[derive(Clone, Copy)]
+struct Tile<'a> {
+    stage: Stage,
+    today: Date,
+    /// Set on the card a search located: its outline and focus.
+    located: Option<&'a FocusHandle>,
+    /// Every column, for "Move to …" menu items.
+    places: &'a Rc<[(ColumnId, SharedString)]>,
+    board: &'a WeakEntity<BoardView>,
+}
+
 /// Where a card sits, for its menu's move commands.
 #[derive(Clone, Copy)]
 struct CardPlace {
@@ -766,15 +1048,14 @@ struct CardPlace {
 
 /// A card on the board. Clicking it opens the editor; dragging it moves it; its
 /// menu offers the same by keyboard.
-fn card_tile(
-    card: &Card,
-    place: CardPlace,
-    stage: Stage,
-    today: Date,
-    places: &Rc<[(ColumnId, SharedString)]>,
-    board: &WeakEntity<BoardView>,
-    cx: &App,
-) -> AnyElement {
+fn card_tile(card: &Card, place: CardPlace, tile: &Tile<'_>, cx: &App) -> AnyElement {
+    let Tile {
+        stage,
+        today,
+        located,
+        places,
+        board,
+    } = *tile;
     let theme = cx.theme();
     let dragged = DraggedCard {
         id: card.id,
@@ -817,6 +1098,13 @@ fn card_tile(
         .bg(surfaces(cx).raised)
         .rounded(theme.radius)
         .cursor_pointer()
+        // A card found by search wears a strong outline and holds keyboard focus.
+        .when_some(located, |button, focus| {
+            button
+                .track_focus(focus)
+                .border_2()
+                .border_color(theme.primary)
+        })
         .on_click(open)
         .child(card_content(card, stage, today, cx));
 
@@ -981,9 +1269,10 @@ fn store_index(from: Option<(ColumnId, usize)>, column: ColumnId, before: usize)
 #[cfg(test)]
 mod tests {
     // Not `use super::*`: the glob would bring in `gpui_kit::test`, which shadows `#[test]`.
-    use super::{Due, Stage, store_index};
+    use super::{CardFilter, Due, DueFilter, Stage, store_index};
     use jiff::civil::{Date, date};
     use kanban_store::ColumnId;
+    use kanban_store::{Card, Store};
 
     const TODO: ColumnId = ColumnId(1);
     const DOING: ColumnId = ColumnId(2);
@@ -1030,5 +1319,74 @@ mod tests {
     fn finished_cards_are_never_pressing() {
         assert_eq!(Due::of(date(2026, 12, 1), TODAY, Stage::Done), Due::Later);
         assert_eq!(Due::of(TODAY, TODAY, Stage::Done), Due::Later);
+    }
+
+    /// A board's only card, given its labels and due date, read back from a store.
+    fn card(labels: &[&str], due: Option<Date>) -> Card {
+        let mut store = Store::open_in_memory().expect("store");
+        let project = store.create_project("Test").expect("project").id;
+        let column = store.board(project).expect("board").columns[0].0.id;
+        let card = store
+            .add_card_with_details(column, "Card", "", due)
+            .expect("card");
+        let names: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+        store.set_card_labels(card, &names).expect("labels");
+        store.board(project).expect("board").columns[0].1[0].clone()
+    }
+
+    #[test]
+    fn no_filter_shows_every_card() {
+        let filter = CardFilter::default();
+        assert!(!filter.is_active());
+        assert!(filter.matches(&card(&[], None), Stage::ToDo, TODAY));
+    }
+
+    #[test]
+    fn a_label_filter_shows_cards_with_any_chosen_label_ignoring_case() {
+        let mut filter = CardFilter::default();
+        filter.toggle_label("Bug");
+        filter.toggle_label("design");
+        assert!(filter.matches(&card(&["bug"], None), Stage::ToDo, TODAY));
+        assert!(filter.matches(&card(&["Design", "Copy"], None), Stage::ToDo, TODAY));
+        assert!(!filter.matches(&card(&["Copy"], None), Stage::ToDo, TODAY));
+        assert!(!filter.matches(&card(&[], None), Stage::ToDo, TODAY));
+
+        // Choosing a label again turns it off.
+        filter.toggle_label("BUG");
+        filter.toggle_label("Design");
+        assert!(!filter.is_active());
+    }
+
+    #[test]
+    fn the_overdue_filter_skips_finished_cards() {
+        let mut filter = CardFilter::default();
+        filter.toggle_due(DueFilter::Overdue);
+        let late = card(&[], Some(date(2026, 12, 10)));
+        assert!(filter.matches(&late, Stage::InProgress, TODAY));
+        assert!(!filter.matches(&late, Stage::Done, TODAY));
+        assert!(!filter.matches(&card(&[], Some(TODAY)), Stage::ToDo, TODAY));
+        assert!(!filter.matches(&card(&[], None), Stage::ToDo, TODAY));
+    }
+
+    #[test]
+    fn the_this_week_filter_covers_today_and_the_next_six_days() {
+        let mut filter = CardFilter::default();
+        filter.toggle_due(DueFilter::ThisWeek);
+        assert!(filter.matches(&card(&[], Some(TODAY)), Stage::ToDo, TODAY));
+        assert!(filter.matches(&card(&[], Some(date(2026, 12, 21))), Stage::ToDo, TODAY));
+        assert!(!filter.matches(&card(&[], Some(date(2026, 12, 22))), Stage::ToDo, TODAY));
+        assert!(!filter.matches(&card(&[], Some(date(2026, 12, 14))), Stage::ToDo, TODAY));
+    }
+
+    #[test]
+    fn label_and_due_filters_both_apply() {
+        let mut filter = CardFilter::default();
+        filter.toggle_label("Bug");
+        filter.toggle_due(DueFilter::Overdue);
+        assert_eq!(filter.count(), 2);
+        let late_bug = card(&["Bug"], Some(date(2026, 12, 10)));
+        let late_other = card(&["Copy"], Some(date(2026, 12, 10)));
+        assert!(filter.matches(&late_bug, Stage::ToDo, TODAY));
+        assert!(!filter.matches(&late_other, Stage::ToDo, TODAY));
     }
 }

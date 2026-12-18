@@ -61,6 +61,8 @@ pub struct Card {
     pub description: String,
     /// The day the card is due, if it has a deadline.
     pub due: Option<Date>,
+    /// Its labels, such as "Bug" or "Design", sorted by name.
+    pub labels: Vec<String>,
 }
 
 /// A project with its cards counted by stage, for overviews such as the home page.
@@ -120,6 +122,41 @@ pub struct Note {
     pub body: String,
     /// When the note was created or last saved.
     pub updated: Timestamp,
+}
+
+/// What a search found, each kind in its own list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SearchResults {
+    pub projects: Vec<Project>,
+    pub cards: Vec<CardMatch>,
+    pub notes: Vec<NoteMatch>,
+}
+
+impl SearchResults {
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty() && self.cards.is_empty() && self.notes.is_empty()
+    }
+}
+
+/// A card found by a search, with where it lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CardMatch {
+    pub card: CardId,
+    pub title: String,
+    pub project: Project,
+    /// The name of the column the card is in.
+    pub column: String,
+}
+
+/// A note found by a search: a general note has no project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct NoteMatch {
+    pub note: NoteId,
+    pub title: String,
+    pub project: Option<Project>,
 }
 
 pub struct Store {
@@ -241,10 +278,35 @@ impl Store {
                         title: row.get(2)?,
                         description: row.get(3)?,
                         due: date_column(row, 4)?,
+                        labels: Vec::new(),
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             board.columns.push((column, cards));
+        }
+
+        // Every label on the board in one query, then handed to its card.
+        let mut labels_query = self.conn.prepare(
+            "SELECT card_labels.card_id, card_labels.name FROM card_labels
+             JOIN cards ON cards.id = card_labels.card_id
+             JOIN columns ON columns.id = cards.column_id
+             WHERE columns.project_id = ?1
+             ORDER BY card_labels.name COLLATE NOCASE",
+        )?;
+        let labels = labels_query
+            .query_map(params![project.0], |row| {
+                Ok((CardId(row.get(0)?), row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        for (card_id, name) in labels {
+            if let Some(card) = board
+                .columns
+                .iter_mut()
+                .flat_map(|(_, cards)| cards.iter_mut())
+                .find(|card| card.id == card_id)
+            {
+                card.labels.push(name);
+            }
         }
         Ok(board)
     }
@@ -431,6 +493,144 @@ impl Store {
             .execute("DELETE FROM notes WHERE id = ?1", params![id.0])?;
         expect_one(changed, "note")
     }
+
+    /// Replaces the card's labels. Names are trimmed; empty names and repeats
+    /// (ignoring case) are dropped, keeping the first spelling.
+    pub fn set_card_labels(&mut self, card: CardId, labels: &[String]) -> StoreResult<()> {
+        let tx = self.conn.transaction()?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM cards WHERE id = ?1)",
+            params![card.0],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Err(StoreError::Missing("card"));
+        }
+        tx.execute(
+            "DELETE FROM card_labels WHERE card_id = ?1",
+            params![card.0],
+        )?;
+        for name in labels
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+        {
+            // The name column ignores case, so a repeat is skipped rather than failing.
+            tx.execute(
+                "INSERT OR IGNORE INTO card_labels (card_id, name) VALUES (?1, ?2)",
+                params![card.0, name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every label used on the project's board, sorted by name. A label exists
+    /// only while some card carries it.
+    pub fn project_labels(&self, project: ProjectId) -> StoreResult<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT card_labels.name FROM card_labels
+             JOIN cards ON cards.id = card_labels.card_id
+             JOIN columns ON columns.id = cards.column_id
+             WHERE columns.project_id = ?1
+             ORDER BY card_labels.name COLLATE NOCASE",
+        )?;
+        let rows = statement.query_map(params![project.0], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Projects, cards and notes containing `query` (ignoring case), at most
+    /// `limit` of each. A card matches on its title, description or a label; a
+    /// note on its title or body. An empty query finds nothing.
+    pub fn search(&self, query: &str, limit: usize) -> StoreResult<SearchResults> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(SearchResults::default());
+        }
+        let pattern = format!("%{}%", escape_like(query));
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+
+        let mut projects = self.conn.prepare(
+            r"SELECT id, name FROM projects WHERE name LIKE ?1 ESCAPE '\'
+              ORDER BY name COLLATE NOCASE, id LIMIT ?2",
+        )?;
+        let projects = projects
+            .query_map(params![pattern, limit], |row| {
+                Ok(Project {
+                    id: ProjectId(row.get(0)?),
+                    name: row.get(1)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut cards = self.conn.prepare(
+            r"SELECT cards.id, cards.title, projects.id, projects.name, columns.name
+              FROM cards
+              JOIN columns ON columns.id = cards.column_id
+              JOIN projects ON projects.id = columns.project_id
+              WHERE cards.title LIKE ?1 ESCAPE '\'
+                 OR cards.description LIKE ?1 ESCAPE '\'
+                 OR EXISTS (SELECT 1 FROM card_labels
+                            WHERE card_labels.card_id = cards.id
+                              AND card_labels.name LIKE ?1 ESCAPE '\')
+              ORDER BY cards.title COLLATE NOCASE, cards.id LIMIT ?2",
+        )?;
+        let cards = cards
+            .query_map(params![pattern, limit], |row| {
+                Ok(CardMatch {
+                    card: CardId(row.get(0)?),
+                    title: row.get(1)?,
+                    project: Project {
+                        id: ProjectId(row.get(2)?),
+                        name: row.get(3)?,
+                    },
+                    column: row.get(4)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut notes = self.conn.prepare(
+            r"SELECT notes.id, notes.title, projects.id, projects.name
+              FROM notes LEFT JOIN projects ON projects.id = notes.project_id
+              WHERE notes.title LIKE ?1 ESCAPE '\' OR notes.body LIKE ?1 ESCAPE '\'
+              ORDER BY notes.updated_at DESC, notes.id DESC LIMIT ?2",
+        )?;
+        let notes = notes
+            .query_map(params![pattern, limit], |row| {
+                let project = match row.get::<_, Option<i64>>(2)? {
+                    Some(id) => Some(Project {
+                        id: ProjectId(id),
+                        name: row.get(3)?,
+                    }),
+                    None => None,
+                };
+                Ok(NoteMatch {
+                    note: NoteId(row.get(0)?),
+                    title: row.get(1)?,
+                    project,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+
+        Ok(SearchResults {
+            projects,
+            cards,
+            notes,
+        })
+    }
+}
+
+/// Escapes `LIKE`'s wildcards (`%`, `_`) and its escape character, so the query
+/// is matched literally.
+fn escape_like(query: &str) -> String {
+    let mut escaped = String::with_capacity(query.len());
+    for ch in query.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
@@ -449,7 +649,7 @@ fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
 /// Schema changes, applied in order. `PRAGMA user_version` records how many have
 /// run, so an existing database only receives the ones it is missing. Never edit a
 /// released entry; append a new one.
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     BASE_SCHEMA,
     // Dates are ISO `YYYY-MM-DD` text, which SQLite compares in date order.
     "ALTER TABLE cards ADD COLUMN due_date TEXT;",
@@ -463,6 +663,13 @@ const MIGRATIONS: [&str; 3] = [
          updated_at TEXT NOT NULL
      );
      CREATE INDEX notes_by_project ON notes (project_id, updated_at);",
+    // A card's labels. Names ignore case, so "bug" and "Bug" are one label.
+    "CREATE TABLE card_labels (
+         card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+         name    TEXT NOT NULL COLLATE NOCASE,
+         PRIMARY KEY (card_id, name)
+     );
+     CREATE INDEX card_labels_by_name ON card_labels (name);",
 ];
 
 fn migrate(conn: &mut Connection) -> StoreResult<()> {
@@ -1009,5 +1216,107 @@ mod tests {
             store.update_note(note.id, "x", "", at(1)),
             Err(StoreError::Missing("note"))
         ));
+    }
+
+    fn labels(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_card_keeps_its_labels_sorted_and_without_repeats() {
+        let (mut store, project) = store_with_project();
+        let column = store.board(project).unwrap().columns[0].0.id;
+        let card = store.add_card(column, "Fix login").unwrap();
+
+        store
+            .set_card_labels(card, &labels(&["urgent", " Bug ", "bug", "", "Backend"]))
+            .unwrap();
+
+        let saved = &store.board(project).unwrap().columns[0].1[0];
+        assert_eq!(saved.labels, ["Backend", "Bug", "urgent"]);
+    }
+
+    #[test]
+    fn a_project_lists_the_labels_its_cards_use() {
+        let (mut store, project) = store_with_project();
+        let column = store.board(project).unwrap().columns[0].0.id;
+        let first = store.add_card(column, "A").unwrap();
+        let second = store.add_card(column, "B").unwrap();
+        store
+            .set_card_labels(first, &labels(&["Design", "Bug"]))
+            .unwrap();
+        store.set_card_labels(second, &labels(&["bug"])).unwrap();
+        assert_eq!(store.project_labels(project).unwrap(), ["Bug", "Design"]);
+
+        // A label no card carries any more is gone.
+        store.set_card_labels(first, &[]).unwrap();
+        assert_eq!(store.project_labels(project).unwrap(), ["bug"]);
+    }
+
+    #[test]
+    fn labelling_a_missing_card_reports_it() {
+        let (mut store, _) = store_with_project();
+        assert!(matches!(
+            store.set_card_labels(CardId(404), &labels(&["x"])),
+            Err(StoreError::Missing("card"))
+        ));
+    }
+
+    #[test]
+    fn search_finds_projects_cards_and_notes_ignoring_case() {
+        let (mut store, project) = store_with_project();
+        let column = store.board(project).unwrap().columns[0].0.id;
+        let by_title = store.add_card(column, "Write launch email").unwrap();
+        let by_description = store
+            .add_card_with_details(column, "Press kit", "For the LAUNCH day", None)
+            .unwrap();
+        let by_label = store.add_card(column, "Pricing page").unwrap();
+        store
+            .set_card_labels(by_label, &labels(&["launch"]))
+            .unwrap();
+        store.add_card(column, "Unrelated").unwrap();
+        store.create_note(None, "Launch ideas", at(0)).unwrap();
+        let note = store.create_note(Some(project), "Plan", at(1)).unwrap();
+        store
+            .update_note(note.id, "Plan", "launch on Monday", at(2))
+            .unwrap();
+
+        let results = store.search("launch", 10).unwrap();
+
+        let projects: Vec<&str> = results.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(projects, ["Launch"]);
+        let cards: Vec<CardId> = results.cards.iter().map(|hit| hit.card).collect();
+        assert_eq!(cards, [by_description, by_label, by_title]);
+        assert_eq!(results.cards[0].column, "To do");
+        let notes: Vec<(&str, bool)> = results
+            .notes
+            .iter()
+            .map(|hit| (hit.title.as_str(), hit.project.is_some()))
+            .collect();
+        assert_eq!(notes, [("Plan", true), ("Launch ideas", false)]);
+    }
+
+    #[test]
+    fn search_treats_wildcards_literally_and_ignores_an_empty_query() {
+        let (mut store, project) = store_with_project();
+        let column = store.board(project).unwrap().columns[0].0.id;
+        store.add_card(column, "100% done").unwrap();
+        store.add_card(column, "1000 users").unwrap();
+
+        let results = store.search("0%", 10).unwrap();
+        let titles: Vec<&str> = results.cards.iter().map(|hit| hit.title.as_str()).collect();
+        assert_eq!(titles, ["100% done"]);
+
+        assert!(store.search("   ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_returns_at_most_the_limit_of_each_kind() {
+        let (mut store, project) = store_with_project();
+        let column = store.board(project).unwrap().columns[0].0.id;
+        for n in 0..5 {
+            store.add_card(column, &format!("Task {n}")).unwrap();
+        }
+        assert_eq!(store.search("task", 3).unwrap().cards.len(), 3);
     }
 }

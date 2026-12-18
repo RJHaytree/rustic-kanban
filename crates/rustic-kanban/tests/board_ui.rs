@@ -3,7 +3,7 @@
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, ScrollDelta, SharedString, TestAppContext,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, ScrollDelta, SharedString, TestAppContext,
     WindowBounds, WindowOptions, point, px, size,
 };
 use kanban_store::{CardId, ProjectId, Store};
@@ -42,7 +42,10 @@ fn seed(cx: &mut TestAppContext) -> (ProjectId, Vec<CardId>) {
     (project, first_cards)
 }
 
-async fn open_board(cx: &mut TestAppContext, project: ProjectId) -> AnyWindowHandle {
+async fn open_board(
+    cx: &mut TestAppContext,
+    project: ProjectId,
+) -> (AnyWindowHandle, Entity<BoardView>) {
     cx.update(gpui_kit::init);
     cx.update(move |cx| {
         gpui_kit::open_window(
@@ -59,7 +62,6 @@ async fn open_board(cx: &mut TestAppContext, project: ProjectId) -> AnyWindowHan
     })
     .await
     .expect("open test window")
-    .0
 }
 
 fn card(id: CardId) -> SharedString {
@@ -74,7 +76,7 @@ fn wheel_down(pixels: f32) -> ScrollDelta {
 #[gpui_kit::test]
 async fn the_wheel_scrolls_the_board_sideways_to_reach_the_last_column(cx: &mut TestAppContext) {
     let (project, first_cards) = seed(cx);
-    let window = open_board(cx, project).await;
+    let (window, _) = open_board(cx, project).await;
     let last = card(*first_cards.last().expect("cards"));
     let short_column_card = card(first_cards[1]);
 
@@ -98,7 +100,7 @@ async fn the_wheel_scrolls_the_board_sideways_to_reach_the_last_column(cx: &mut 
 #[gpui_kit::test]
 async fn the_wheel_over_a_long_column_scrolls_only_that_column(cx: &mut TestAppContext) {
     let (project, first_cards) = seed(cx);
-    let window = open_board(cx, project).await;
+    let (window, _) = open_board(cx, project).await;
     let long_column_card = card(first_cards[0]);
     let last = card(*first_cards.last().expect("cards"));
 
@@ -118,4 +120,60 @@ async fn the_wheel_over_a_long_column_scrolls_only_that_column(cx: &mut TestAppC
         );
     })
     .unwrap();
+}
+
+/// The last card of the long first column, read back from the store.
+fn last_card_of_first_column(cx: &mut TestAppContext, project: ProjectId) -> CardId {
+    cx.update(|cx| {
+        let board = cx.global::<Database>().board(project).expect("board");
+        board.columns[0].1.last().expect("cards").id
+    })
+}
+
+#[gpui_kit::test]
+async fn a_located_card_is_scrolled_into_view_and_focused(cx: &mut TestAppContext) {
+    let (project, first_cards) = seed(cx);
+    let (window, view) = open_board(cx, project).await;
+    let deep = last_card_of_first_column(cx, project);
+    let far = *first_cards.last().expect("cards");
+
+    for target in [deep, far] {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |board, cx| board.locate_card(target, window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window, |_, window, cx| {
+            // One frame applies the scroll, the next shows where it landed.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let long_column = cx
+                .global::<Database>()
+                .board(project)
+                .expect("board")
+                .columns[0]
+                .0
+                .id;
+            let column = window.find(format!("column-{}", long_column.0)).bounds();
+            assert!(
+                column.bottom() <= px(600.),
+                "the long column fits the window: {column:?}"
+            );
+            let found = window.find(card(target));
+            let bounds = found.bounds();
+            assert!(
+                bounds.top() >= px(0.) && bounds.bottom() <= px(600.),
+                "card {} is in view vertically: {bounds:?}",
+                target.0
+            );
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= px(800.),
+                "card {} is in view horizontally: {bounds:?}",
+                target.0
+            );
+            assert_eq!(found.focused(), Some(true), "card {} has focus", target.0);
+        })
+        .unwrap();
+    }
 }

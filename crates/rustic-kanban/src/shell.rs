@@ -21,6 +21,7 @@ use crate::board::{BoardEvent, BoardView};
 use crate::dialogs::{self, NameDialog};
 use crate::notes::NotesView;
 use crate::projects::{ProjectList, ProjectListEvent};
+use crate::search::{FocusSearch, SearchBar, SearchEvent, SearchTarget};
 
 /// The screen beside the sidebar.
 enum Screen {
@@ -39,13 +40,32 @@ pub struct AppShell {
     projects: Entity<ProjectList>,
     /// The general notes, kept for the session so the open note is remembered.
     notes: Entity<NotesView>,
+    search: Entity<SearchBar>,
+    /// The window's fallback focus. A shortcut travels from whatever has focus up
+    /// to the root, so with nothing focused Ctrl+K would reach no one; the shell
+    /// holds focus whenever nothing else does.
+    focus: FocusHandle,
     screen: Screen,
     _open: Subscription,
+    _search: Subscription,
 }
 
 impl AppShell {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let projects = cx.new(ProjectList::new);
+        let search = cx.new(|cx| SearchBar::new(window, cx));
+        let search_events = cx.subscribe_in(
+            &search,
+            window,
+            |this, _, event: &SearchEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                if let SearchEvent::Open(target) = event {
+                    this.open_search_result(target.clone(), window, cx);
+                }
+            },
+        );
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let open = cx.subscribe(&projects, |this, _, event: &ProjectListEvent, cx| {
             let ProjectListEvent::Open { project, name } = event;
             this.open_board(*project, name.clone(), cx);
@@ -53,8 +73,11 @@ impl AppShell {
         Self {
             projects,
             notes: cx.new(|cx| NotesView::new(None, cx)),
+            search,
+            focus,
             screen: Screen::Overview,
             _open: open,
+            _search: search_events,
         }
     }
 
@@ -81,6 +104,45 @@ impl AppShell {
             _events: events,
         };
         cx.notify();
+    }
+
+    /// Opens what a search found: a project's board, a card located on its board,
+    /// or a note in its list.
+    fn open_search_result(
+        &mut self,
+        target: SearchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            SearchTarget::Project { project, name } => self.open_board(project, name, cx),
+            SearchTarget::Card {
+                project,
+                name,
+                card,
+            } => {
+                self.open_board(project, name, cx);
+                if let Screen::Board { view, .. } = &self.screen {
+                    view.update(cx, |board, cx| board.locate_card(card, window, cx));
+                }
+            }
+            SearchTarget::Note {
+                project: Some((project, name)),
+                note,
+            } => {
+                self.open_board(project, name, cx);
+                if let Screen::Board { view, .. } = &self.screen {
+                    view.update(cx, |board, cx| board.show_note(note, cx));
+                }
+            }
+            SearchTarget::Note {
+                project: None,
+                note,
+            } => {
+                self.show_notes(cx);
+                self.notes.update(cx, |notes, cx| notes.reveal(note, cx));
+            }
+        }
     }
 
     fn show_notes(&mut self, cx: &mut Context<Self>) {
@@ -209,14 +271,20 @@ impl AppShell {
         // `TitleBar` keeps the drag region, double-click-to-maximize and the native
         // minimize / maximize / close buttons (with Windows Snap Layouts); the app
         // only supplies what sits in it.
-        TitleBar::new().child(
-            h_flex()
-                .gap_2()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(Icon::new(LucideIcon::SquareKanban).small())
-                .child("Rustic Kanban"),
-        )
+        // Name, search, then an equal spacer, so the search sits centred between the
+        // name and the window controls.
+        TitleBar::new()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(Icon::new(LucideIcon::SquareKanban).small())
+                    .child("Rustic Kanban"),
+            )
+            .child(self.search.clone())
+            .child(div().flex_1())
     }
 
     /// Overview, then every project. The selected row shows which screen is open;
@@ -337,6 +405,21 @@ impl Render for AppShell {
         };
         v_flex()
             .size_full()
+            .track_focus(&self.focus)
+            // A press that leaves nothing focused (empty space, a label) hands focus
+            // back to the shell; it never takes focus from a control that took it.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if window.focused(cx).is_none() {
+                        window.focus(&this.focus, cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.search
+                    .update(cx, |search, cx| search.focus(window, cx));
+            }))
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_title_bar(cx))

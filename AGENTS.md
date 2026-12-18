@@ -119,6 +119,27 @@ Built in stages, each reviewed before the next:
    source; saved as typed (no Save button, no lost drafts), Done returns to the formatted
    view. Note edit times are passed into the store (`Timestamp`), never read from a clock
    there, so ordering tests are deterministic.
+   Labels, filters and search built (store migration 4, `card_labels`): labels are free-text
+   tags on cards, picked or added in the card dialog (`LabelPicker`), shown as neutral chips;
+   a label exists while a card uses it. Board Filter menu: Overdue / Due this week and labels
+   (any chosen label); the button stays selected and counts choices, column pills show
+   "shown/total", Clear filters resets. `search.rs`: title-bar search (Ctrl+K, ↑↓, Enter,
+   Esc) over projects, cards (title, description, labels) and notes; `AppShell` opens the
+   chosen result. A card result is located, not opened (Ryan's call): Board tab, a hiding
+   filter cleared, scrolled into view both ways, outlined and focused (Enter opens it),
+   until the next press on the board.
+- Gotcha: shortcuts travel from the focused element up to the root, so with nothing
+  focused they reach no one. `AppShell` holds a fallback `FocusHandle` (focused at launch,
+  after search, and when a press leaves nothing focused).
+- Gotcha: `ScrollHandle::scroll_to_item(ix)` counts the scroll area's children, and
+  `.vertical_scrollbar()` / `.horizontal_scrollbar()` add a child where they're called.
+  Call them after the content, or item `ix` is off by one.
+- Gotcha: key bindings need real modifiers (`ctrl-k` / `cmd-k`). `secondary-` works only
+  in test helpers; `KeyBinding::new` panics on it at startup. `search::key_bindings` is
+  covered by a test for that reason.
+- Gotcha: never `read` an entity from code that runs inside that entity's `update` (GPUI
+  panics: "already being updated"). E.g. `BoardView::open_card` passes its labels to
+  `card_editor::open_with_labels` instead of letting the editor read the board.
 - UI tests: sidebar rows scope their IDs, so tests find them by accessible name
   (`TestQueryExt::find_by_label`) and click the centre (`tests/shell_ui.rs`).
 - Gotcha: `Button` always centres its `.label()`/`.icon()` (the inner row's style is

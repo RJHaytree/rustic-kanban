@@ -18,6 +18,7 @@ mod demo;
 mod dialogs;
 pub mod notes;
 pub mod projects;
+pub mod search;
 pub mod shell;
 mod surfaces;
 
@@ -100,6 +101,7 @@ pub fn run() {
         init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         cx.set_global(Database::new(store));
+        cx.bind_keys(search::key_bindings());
 
         // Physical window sizes: the one place pixels are the right unit. The default
         // fits the sidebar and three columns; the minimum keeps the sidebar and one
@@ -117,6 +119,9 @@ pub fn run() {
             ..TitleBar::window_options()
         };
 
-        open_window(options, cx, |_, cx| cx.new(AppShell::new)).detach_and_log_err(cx);
+        open_window(options, cx, |window, cx| {
+            cx.new(|cx| AppShell::new(window, cx))
+        })
+        .detach_and_log_err(cx);
     });
 }
