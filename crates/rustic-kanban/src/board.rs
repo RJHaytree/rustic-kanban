@@ -16,6 +16,7 @@ use gpui_kit::component::{
     h_flex,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
+    tab::TabBar,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,6 +27,7 @@ use kanban_store::{Board, Card, CardId, Column, ColumnId, ProjectId};
 use crate::card_editor::{self, CardDialog};
 use crate::dates::relative_day;
 use crate::dialogs::{self, NameDialog};
+use crate::notes::NotesView;
 use crate::surfaces::surfaces;
 use crate::{Database, today};
 
@@ -52,6 +54,17 @@ pub struct BoardView {
     columns_scroll: ScrollHandle,
     /// Each column's card list scroll position.
     card_scrolls: HashMap<ColumnId, ScrollHandle>,
+    /// Which tab shows below the header.
+    tab: BoardTab,
+    /// The project's notes, shown on the Notes tab.
+    notes: Entity<NotesView>,
+}
+
+/// The board header's tabs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoardTab {
+    Board,
+    Notes,
 }
 
 impl EventEmitter<BoardEvent> for BoardView {}
@@ -72,6 +85,8 @@ impl BoardView {
             load_error: None,
             columns_scroll: ScrollHandle::new(),
             card_scrolls: HashMap::new(),
+            tab: BoardTab::Board,
+            notes: cx.new(|cx| NotesView::new(Some(project), cx)),
         };
         view.reload(cx);
         view
@@ -238,9 +253,8 @@ impl BoardView {
             .flex_shrink_0()
             .gap_3()
             .px_6()
-            .py_3()
-            .border_b_1()
-            .border_color(theme.border)
+            .pt_3()
+            .pb_2()
             .child(Icon::new(LucideIcon::FolderKanban).text_color(theme.muted_foreground))
             .child(
                 div()
@@ -259,29 +273,31 @@ impl BoardView {
                     .text_color(theme.muted_foreground)
                     .child(self.progress_line()),
             )
-            .child(
-                Button::new("add-column")
-                    .small()
-                    .cursor_pointer()
-                    .icon(IconName::Plus)
-                    .label("Add column…")
-                    .on_click(cx.listener(|_, _, window, cx| {
-                        let board = cx.entity().downgrade();
-                        dialogs::ask_for_name(
-                            NameDialog {
-                                heading: "New column".into(),
-                                ok_text: "Add",
-                                placeholder: "Column name",
-                                initial: None,
-                            },
-                            Rc::new(move |name, window, cx| {
-                                run(&board, window, cx, |board, cx| board.add_column(name, cx));
-                            }),
-                            window,
-                            cx,
-                        );
-                    })),
-            )
+            .when(self.tab == BoardTab::Board, |header| {
+                header.child(
+                    Button::new("add-column")
+                        .small()
+                        .cursor_pointer()
+                        .icon(IconName::Plus)
+                        .label("Add column…")
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            let board = cx.entity().downgrade();
+                            dialogs::ask_for_name(
+                                NameDialog {
+                                    heading: "New column".into(),
+                                    ok_text: "Add",
+                                    placeholder: "Column name",
+                                    initial: None,
+                                },
+                                Rc::new(move |name, window, cx| {
+                                    run(&board, window, cx, |board, cx| board.add_column(name, cx));
+                                }),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
             .child(
                 Button::new("project-menu")
                     .ghost()
@@ -514,18 +530,50 @@ impl BoardView {
 
 impl Render for BoardView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.tab;
         v_flex()
             .size_full()
             .child(self.render_header(cx))
-            .map(|view| match self.load_error.clone() {
-                Some(error) => view.child(
-                    div()
-                        .px_6()
-                        .pt_4()
-                        .text_color(cx.theme().danger)
-                        .child(error),
-                ),
-                None => view.child(self.render_columns(cx)),
+            .child(
+                // The tabs sit on the header's lower edge, aligned with its text.
+                div()
+                    .flex_shrink_0()
+                    .px_6()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        TabBar::new("board-tabs")
+                            .underline()
+                            .selected_index(match tab {
+                                BoardTab::Board => 0,
+                                BoardTab::Notes => 1,
+                            })
+                            .child("Board")
+                            .child("Notes")
+                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                                this.tab = if *ix == 1 {
+                                    BoardTab::Notes
+                                } else {
+                                    BoardTab::Board
+                                };
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(tab == BoardTab::Notes, |view| {
+                view.child(div().flex_1().min_h_0().child(self.notes.clone()))
+            })
+            .when(tab == BoardTab::Board, |view| {
+                view.map(|view| match self.load_error.clone() {
+                    Some(error) => view.child(
+                        div()
+                            .px_6()
+                            .pt_4()
+                            .text_color(cx.theme().danger)
+                            .child(error),
+                    ),
+                    None => view.child(self.render_columns(cx)),
+                })
             })
     }
 }

@@ -113,7 +113,12 @@ Built in stages, each reviewed before the next:
    stage icon (circle / dot / check, so stage reads without colour) and count pill. Cards:
    title plus a details row (due: Overdue = danger + ⚠, due today/tomorrow = warning, else
    muted; description marker), and a full screen-reader label.
-4. Next — to be agreed with Ryan.
+4. Ryan's agreed order: notes → labels with search and filters → checklists, each reviewed.
+   Notes built (`notes.rs`, store migration 3): general notes (sidebar → Notes) and project
+   notes (board tab Board | Notes); Markdown shown with `TextView::markdown`, edited as
+   source; saved as typed (no Save button, no lost drafts), Done returns to the formatted
+   view. Note edit times are passed into the store (`Timestamp`), never read from a clock
+   there, so ordering tests are deterministic.
 - UI tests: sidebar rows scope their IDs, so tests find them by accessible name
   (`TestQueryExt::find_by_label`) and click the centre (`tests/shell_ui.rs`).
 - Gotcha: `Button` always centres its `.label()`/`.icon()` (the inner row's style is

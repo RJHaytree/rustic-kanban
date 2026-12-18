@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use jiff::Timestamp;
 use jiff::ToSpan as _;
 use jiff::civil::Date;
 use rusqlite::types::Type;
@@ -103,6 +104,22 @@ impl ProjectSummary {
 #[non_exhaustive]
 pub struct Board {
     pub columns: Vec<(Column, Vec<Card>)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NoteId(pub i64);
+
+/// A Markdown note: either general (`project` is `None`) or one project's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Note {
+    pub id: NoteId,
+    pub project: Option<ProjectId>,
+    pub title: String,
+    /// Markdown source.
+    pub body: String,
+    /// When the note was created or last saved.
+    pub updated: Timestamp,
 }
 
 pub struct Store {
@@ -361,15 +378,91 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    /// The general notes (`None`) or one project's notes, most recently edited first.
+    pub fn notes(&self, project: Option<ProjectId>) -> StoreResult<Vec<Note>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, project_id, title, body, updated_at FROM notes
+             WHERE project_id IS ?1
+             ORDER BY updated_at DESC, id DESC",
+        )?;
+        let rows = statement.query_map(params![project.map(|p| p.0)], note_from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Creates an empty note titled `title`, edited `now`.
+    pub fn create_note(
+        &self,
+        project: Option<ProjectId>,
+        title: &str,
+        now: Timestamp,
+    ) -> StoreResult<Note> {
+        self.conn.execute(
+            "INSERT INTO notes (project_id, title, body, updated_at) VALUES (?1, ?2, '', ?3)",
+            params![project.map(|p| p.0), title, now.to_string()],
+        )?;
+        Ok(Note {
+            id: NoteId(self.conn.last_insert_rowid()),
+            project,
+            title: title.to_owned(),
+            body: String::new(),
+            updated: now,
+        })
+    }
+
+    /// Saves a note's title and body, marking it edited `now`.
+    pub fn update_note(
+        &self,
+        id: NoteId,
+        title: &str,
+        body: &str,
+        now: Timestamp,
+    ) -> StoreResult<()> {
+        let changed = self.conn.execute(
+            "UPDATE notes SET title = ?1, body = ?2, updated_at = ?3 WHERE id = ?4",
+            params![title, body, now.to_string(), id.0],
+        )?;
+        expect_one(changed, "note")
+    }
+
+    pub fn delete_note(&self, id: NoteId) -> StoreResult<()> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM notes WHERE id = ?1", params![id.0])?;
+        expect_one(changed, "note")
+    }
+}
+
+fn note_from_row(row: &Row<'_>) -> rusqlite::Result<Note> {
+    let updated: String = row.get(4)?;
+    Ok(Note {
+        id: NoteId(row.get(0)?),
+        project: row.get::<_, Option<i64>>(1)?.map(ProjectId),
+        title: row.get(2)?,
+        body: row.get(3)?,
+        updated: updated.parse().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(4, Type::Text, Box::new(error))
+        })?,
+    })
 }
 
 /// Schema changes, applied in order. `PRAGMA user_version` records how many have
 /// run, so an existing database only receives the ones it is missing. Never edit a
 /// released entry; append a new one.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     BASE_SCHEMA,
     // Dates are ISO `YYYY-MM-DD` text, which SQLite compares in date order.
     "ALTER TABLE cards ADD COLUMN due_date TEXT;",
+    // A note with no project is a general note. `updated_at` is an RFC 3339 UTC
+    // timestamp, which sorts as text in time order.
+    "CREATE TABLE notes (
+         id         INTEGER PRIMARY KEY,
+         project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
+         title      TEXT NOT NULL,
+         body       TEXT NOT NULL DEFAULT '',
+         updated_at TEXT NOT NULL
+     );
+     CREATE INDEX notes_by_project ON notes (project_id, updated_at);",
 ];
 
 fn migrate(conn: &mut Connection) -> StoreResult<()> {
@@ -840,5 +933,81 @@ mod tests {
 
         let card = &store.board(ProjectId(1)).expect("board").columns[0].1[0];
         assert_eq!((card.title.as_str(), card.due), ("Kept", None));
+        assert!(store.notes(None).expect("notes").is_empty());
+    }
+
+    /// `seconds` after a fixed instant, so note ordering doesn't depend on the clock.
+    fn at(seconds: i64) -> Timestamp {
+        Timestamp::from_second(1_800_000_000 + seconds).expect("valid")
+    }
+
+    fn note_titles(store: &Store, project: Option<ProjectId>) -> Vec<String> {
+        store
+            .notes(project)
+            .expect("notes")
+            .into_iter()
+            .map(|note| note.title)
+            .collect()
+    }
+
+    #[test]
+    fn general_and_project_notes_are_kept_apart() {
+        let (store, project) = store_with_project();
+        store.create_note(None, "Ideas", at(0)).expect("note");
+        store
+            .create_note(Some(project), "Launch plan", at(1))
+            .expect("note");
+
+        assert_eq!(note_titles(&store, None), ["Ideas"]);
+        assert_eq!(note_titles(&store, Some(project)), ["Launch plan"]);
+    }
+
+    #[test]
+    fn the_most_recently_edited_note_comes_first() {
+        let store = Store::open_in_memory().expect("store");
+        let first = store.create_note(None, "First", at(0)).expect("note");
+        store.create_note(None, "Second", at(1)).expect("note");
+        assert_eq!(note_titles(&store, None), ["Second", "First"]);
+
+        store
+            .update_note(first.id, "First, edited", "# Heading", at(2))
+            .expect("saved");
+
+        let notes = store.notes(None).expect("notes");
+        assert_eq!(notes[0].title, "First, edited");
+        assert_eq!(notes[0].body, "# Heading");
+        assert_eq!(notes[0].updated, at(2));
+    }
+
+    #[test]
+    fn deleting_a_project_deletes_its_notes_but_not_general_ones() {
+        let (store, project) = store_with_project();
+        store.create_note(None, "Ideas", at(0)).expect("note");
+        store
+            .create_note(Some(project), "Launch plan", at(1))
+            .expect("note");
+
+        store.delete_project(project).expect("deleted");
+
+        assert_eq!(note_titles(&store, None), ["Ideas"]);
+        assert!(note_titles(&store, Some(project)).is_empty());
+    }
+
+    #[test]
+    fn a_deleted_note_is_gone_and_a_missing_one_is_reported() {
+        let store = Store::open_in_memory().expect("store");
+        let note = store.create_note(None, "Scratch", at(0)).expect("note");
+
+        store.delete_note(note.id).expect("deleted");
+
+        assert!(note_titles(&store, None).is_empty());
+        assert!(matches!(
+            store.delete_note(note.id),
+            Err(StoreError::Missing("note"))
+        ));
+        assert!(matches!(
+            store.update_note(note.id, "x", "", at(1)),
+            Err(StoreError::Missing("note"))
+        ));
     }
 }

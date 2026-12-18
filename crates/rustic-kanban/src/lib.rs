@@ -16,6 +16,7 @@ mod dates;
 #[cfg(debug_assertions)]
 mod demo;
 mod dialogs;
+pub mod notes;
 pub mod projects;
 pub mod shell;
 mod surfaces;

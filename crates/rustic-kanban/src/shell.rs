@@ -19,11 +19,13 @@ use kanban_store::{ProjectId, ProjectSummary};
 use crate::Database;
 use crate::board::{BoardEvent, BoardView};
 use crate::dialogs::{self, NameDialog};
+use crate::notes::NotesView;
 use crate::projects::{ProjectList, ProjectListEvent};
 
 /// The screen beside the sidebar.
 enum Screen {
     Overview,
+    Notes,
     Board {
         view: Entity<BoardView>,
         _events: Subscription,
@@ -35,6 +37,8 @@ enum Screen {
 /// ask to navigate through events.
 pub struct AppShell {
     projects: Entity<ProjectList>,
+    /// The general notes, kept for the session so the open note is remembered.
+    notes: Entity<NotesView>,
     screen: Screen,
     _open: Subscription,
 }
@@ -48,6 +52,7 @@ impl AppShell {
         });
         Self {
             projects,
+            notes: cx.new(|cx| NotesView::new(None, cx)),
             screen: Screen::Overview,
             _open: open,
         }
@@ -56,7 +61,7 @@ impl AppShell {
     /// The project whose board is showing, if any.
     fn current_project(&self, cx: &App) -> Option<ProjectId> {
         match &self.screen {
-            Screen::Overview => None,
+            Screen::Overview | Screen::Notes => None,
             Screen::Board { view, .. } => Some(view.read(cx).project()),
         }
     }
@@ -75,6 +80,11 @@ impl AppShell {
             view,
             _events: events,
         };
+        cx.notify();
+    }
+
+    fn show_notes(&mut self, cx: &mut Context<Self>) {
+        self.screen = Screen::Notes;
         cx.notify();
     }
 
@@ -218,8 +228,13 @@ impl AppShell {
         let overview = SidebarMenuItem::new("Overview")
             .id("nav-overview")
             .icon(Icon::new(LucideIcon::LayoutDashboard))
-            .active(current.is_none())
+            .active(matches!(self.screen, Screen::Overview))
             .on_click(cx.listener(|this, _, _, cx| this.show_overview(cx)));
+        let notes = SidebarMenuItem::new("Notes")
+            .id("nav-notes")
+            .icon(Icon::new(LucideIcon::NotebookText))
+            .active(matches!(self.screen, Screen::Notes))
+            .on_click(cx.listener(|this, _, _, cx| this.show_notes(cx)));
 
         let projects: Vec<SidebarMenuItem> = self
             .projects
@@ -301,7 +316,10 @@ impl AppShell {
         };
 
         Sidebar::new("sidebar")
-            .child(SidebarGroup::new("Workspace").child(SidebarMenu::new().child(overview)))
+            .child(
+                SidebarGroup::new("Workspace")
+                    .child(SidebarMenu::new().child(overview).child(notes)),
+            )
             .child(
                 SidebarGroup::new("Projects")
                     .suffix(new_project)
@@ -314,6 +332,7 @@ impl Render for AppShell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen: AnyView = match &self.screen {
             Screen::Overview => self.projects.clone().into(),
+            Screen::Notes => self.notes.clone().into(),
             Screen::Board { view, .. } => view.clone().into(),
         };
         v_flex()
