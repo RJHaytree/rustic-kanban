@@ -1,0 +1,16 @@
+[package]
+name = "rustic-kanban"
+description = "A Kanban board desktop app built with GPUI Kit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+dirs.workspace = true
+gpui-kit.workspace = true
+jiff.workspace = true
+kanban-store.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

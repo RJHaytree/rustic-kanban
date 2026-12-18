@@ -1,0 +1,12 @@
+[package]
+name = "kanban-store"
+description = "SQLite persistence and domain types for Rustic Kanban. No UI dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+jiff.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+
+[workspace.dependencies]
+kanban-store = { path = "crates/kanban-store" }
+dirs = "7.0.0"
+gpui-kit = "1.0.0"
+jiff = "1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+thiserror = "2.0.21"
